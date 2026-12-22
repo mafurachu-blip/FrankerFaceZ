@@ -63,6 +63,16 @@ const IMAGE_SCROLL_DELAY = 200;
 // How long to wait before each attempt to reload an image that failed to load.
 const IMAGE_RETRY_DELAYS = [1000, 5000];
 
+// How long to wait for an image from our own storage before showing a still
+// version of it, or loading it normally if there is no still version.
+const IMAGE_STILL_DELAY = 300;
+const IMAGE_SLOW_DELAY = 3000;
+
+// How long to wait before starting over, if an image still hasn't loaded, and
+// how many times we should do that.
+const IMAGE_RELOAD_DELAY = 15000;
+const IMAGE_MAX_RELOADS = 10;
+
 
 function maybe_date(val) {
 	if ( ! val )
@@ -974,12 +984,21 @@ export default class EmoteMenu extends Module {
 				super(props);
 
 				this.attempt = 0;
+				this.reload = 0;
 				this.ref = null;
 
 				// Without a known size, we can't reserve space for the image.
+				this.eager = ! window.IntersectionObserver || ! props.width || ! props.height;
+
+				// The mode is what we're displaying:
+				// - none: A placeholder of the same size as the image.
+				// - still: A small, still version of an animated image.
+				// - normal: The image, loaded normally by the browser.
+				// - cached: The image, from our own storage.
 				this.state = {
-					load: ! window.IntersectionObserver || ! props.width || ! props.height,
-					cached: null
+					mode: this.eager ? 'normal' : 'none',
+					cached: null,
+					loaded: this.eager
 				};
 
 				this.saveRef = ref => {
@@ -999,16 +1018,34 @@ export default class EmoteMenu extends Module {
 				if ( this.props.src === old_props.src )
 					return;
 
-				this.attempt = 0;
-				if ( this.state.load )
-					this.load();
+				this.attempt = this.reload = 0;
+				if ( this.eager )
+					return;
+
+				// If we've loaded, then we haven't been observed for a while.
+				if ( this.state.loaded )
+					this.near = false;
+
+				this.clearTimers();
+				this.release();
+				this._waiting = false;
+				this.setState({mode: 'none', cached: null, loaded: false}, () => {
+					if ( this.near )
+						this.load();
+				});
 			}
 
 			componentWillUnmount() {
 				this._unmounted = true;
-				clearTimeout(this._load_timer);
-				clearTimeout(this._retry_timer);
+				this.clearTimers();
 				this.release();
+			}
+
+			clearTimers() {
+				clearTimeout(this._load_timer);
+				clearTimeout(this._slow_timer);
+				clearTimeout(this._retry_timer);
+				clearTimeout(this._reload_timer);
 			}
 
 			release() {
@@ -1018,37 +1055,79 @@ export default class EmoteMenu extends Module {
 			}
 
 			async load() {
-				const {src, srcSet} = this.props;
-				if ( this._loading === src )
+				const {src, srcSet, stillSrc} = this.props;
+				if ( this._unmounted || this.state.loaded || this._loading === src )
 					return;
 
+				if ( ! canCacheImage(src) ) {
+					this.setState({mode: 'normal', cached: null});
+					return;
+				}
+
 				this._loading = src;
-				const cached = canCacheImage(src)
-					? await getCachedImage(pickImage(src, srcSet), () => this.isWanted())
-					: null;
+				clearTimeout(this._reload_timer);
 
-				if ( this._loading === src )
+				// Never leave an empty space for long, no matter what happens
+				// to the image we're waiting for.
+				const showInstead = () => {
+					this._waiting = true;
+					this.showInstead();
+				};
+
+				this._waiting = false;
+				this._slow_timer = setTimeout(showInstead, stillSrc ? IMAGE_STILL_DELAY : IMAGE_SLOW_DELAY);
+
+				const current = () => this._loading === src,
+					cached = await getCachedImage(
+						pickImage(src, srcSet),
+						() => this.isWanted(),
+						() => stillSrc && current() && showInstead(),
+						// We have nothing to show until this is done.
+						! stillSrc
+					),
+					outdated = ! current();
+
+				if ( ! outdated ) {
 					this._loading = null;
+					this._waiting = false;
+					clearTimeout(this._slow_timer);
+				}
 
-				if ( this._unmounted || src !== this.props.src ) {
+				if ( outdated || this._unmounted || this.state.loaded || src !== this.props.src ) {
 					if ( cached )
 						URL.revokeObjectURL(cached);
 					return;
 				}
 
-				// We were skipped, because we weren't near the visible area.
+				// We were skipped, or we need to load normally but we're not near
+				// the visible area. We'll try again once we are.
+				if ( ! cached && ! this.isWanted() )
+					return;
+
 				if ( cached === undefined ) {
-					if ( this.isWanted() )
-						this.load();
+					this.load();
 					return;
 				}
 
 				this.release();
-				this.setState({load: true, cached});
+				this.setState({mode: cached ? 'cached' : 'normal', cached});
+
+				// If loading it normally doesn't work either, start over.
+				if ( ! cached && this.reload++ < IMAGE_MAX_RELOADS )
+					this._reload_timer = setTimeout(() => {
+						if ( this.isWanted() )
+							this.load();
+					}, IMAGE_RELOAD_DELAY);
+			}
+
+			// Show something else while we wait for our image.
+			showInstead() {
+				if ( this._waiting && this.isWanted() && this.state.mode === 'none' )
+					this.setState({mode: this.props.stillSrc ? 'still' : 'normal'});
 			}
 
 			isWanted() {
-				return ! this._unmounted && (this.state.load || this.near);
+				return ! this._unmounted && this.near;
 			}
 
 			setIntersecting(intersecting, delay) {
@@ -1057,28 +1136,47 @@ export default class EmoteMenu extends Module {
 				if ( ! intersecting )
 					return;
 
-				if ( delay && ! loaded_images.has(this.props.src) )
+				if ( this._loading === this.props.src )
+					this.showInstead();
+				else if ( delay && ! loaded_images.has(this.props.src) )
 					this._load_timer = setTimeout(() => this.load(), delay);
 				else
 					this.load();
 			}
 
-			onLoad() {
+			onLoad(event) {
+				const {mode, cached, loaded} = this.state;
+
+				// This might be for the image that we were showing previously.
+				if ( mode === 'still' || (cached && event.currentTarget.currentSrc !== cached) )
+					return;
+
 				this.attempt = 0;
 				loaded_images.add(this.props.src);
+				if ( loaded )
+					return;
+
+				this.clearTimers();
 				this.release();
+				this.setState({loaded: true});
 			}
 
 			onError(event) {
+				const {mode, cached} = this.state,
+					img = event.currentTarget;
+
 				// If we have a bad copy, get rid of it and load the image normally.
-				if ( this.state.cached ) {
+				if ( cached ) {
+					if ( img.currentSrc && img.currentSrc !== cached )
+						return;
+
 					removeCachedImage(pickImage(this.props.src, this.props.srcSet));
 					this.release();
-					this.setState({cached: null});
+					this.setState({mode: 'normal', cached: null});
 					return;
 				}
 
-				const img = event.currentTarget,
+				const src = mode === 'still' ? this.props.stillSrc : this.props.src,
 					delay = IMAGE_RETRY_DELAYS[this.attempt++];
 
 				loaded_images.delete(this.props.src);
@@ -1087,21 +1185,35 @@ export default class EmoteMenu extends Module {
 				// Assigning src makes the browser load the image again, even
 				// though the value hasn't changed.
 				if ( delay )
-					this._retry_timer = setTimeout(() => img.src = this.props.src, delay);
+					this._retry_timer = setTimeout(() => {
+						if ( this.state.mode === mode )
+							img.src = src;
+					}, delay);
 			}
 
 			render() {
-				const {emoji, src, srcSet, name, width, height} = this.props,
-					cached = this.state.cached,
+				const {emoji, name, width, height} = this.props,
+					{mode, cached, loaded} = this.state,
+					ref = loaded ? null : this.saveRef,
 					cls = `emote-picker__emote-image${emoji ? ' ffz-emoji' : ''}`;
 
-				if ( ! this.state.load )
-					return <span ref={this.saveRef} class={cls} style={{width: `${width}px`, height: `${height}px`}} />;
+				if ( mode === 'none' )
+					return <span ref={ref} class={cls} style={{width: `${width}px`, height: `${height}px`}} />;
+
+				let {src, srcSet} = this.props;
+				if ( mode === 'still' ) {
+					src = this.props.stillSrc;
+					srcSet = this.props.stillSrcSet;
+				} else if ( mode === 'cached' ) {
+					src = cached;
+					srcSet = null;
+				}
 
 				return (<img
+					ref={ref}
 					class={cls}
-					src={cached ?? src}
-					srcSet={cached ? null : srcSet}
+					src={src}
+					srcSet={srcSet}
 					alt={name}
 					height={height ? `${height}px` : null}
 					width={width ? `${width}px` : null}
@@ -1398,10 +1510,12 @@ export default class EmoteMenu extends Module {
 
 					tt = t.chat.context.get('chat.emote-menu.tooltips');
 
-				let src, srcSet;
+				let src, srcSet, stillSrc, stillSrcSet;
 				if ( animated && emote.animSrc ) {
 					src = emote.animSrc;
 					srcSet = emote.animSrcSet;
+					stillSrc = emote.src;
+					stillSrcSet = emote.srcSet;
 				} else {
 					src = emote.src;
 					srcSet = emote.srcSet;
@@ -1431,6 +1545,8 @@ export default class EmoteMenu extends Module {
 							emoji={emote.emoji}
 							src={src}
 							srcSet={srcSet}
+							stillSrc={stillSrc}
+							stillSrcSet={stillSrcSet}
 							name={emote.name}
 							height={emote.height}
 							width={emote.width}

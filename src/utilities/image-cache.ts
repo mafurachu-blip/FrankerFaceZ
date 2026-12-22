@@ -27,30 +27,56 @@ const HOSTS = [
  */
 const MAX_DOWNLOADS = 20;
 
-/** Give up on a download when it receives nothing for this long. */
-const STALL_TIMEOUT = 10_000;
+/**
+ * How many of those downloads are reserved for urgent images, so that they
+ * don't have to wait for a lot of big images.
+ */
+const URGENT_DOWNLOADS = 6;
 
-/** How long to wait before each new attempt at a failed download. */
-const RETRY_DELAYS = [500, 3000];
+/** Give up on a download when it receives nothing for this long. */
+const STALL_TIMEOUT = 6_000;
+
+/** Give up on the browser's storage when it takes longer than this. */
+const STORAGE_TIMEOUT = 3_000;
+
+/** How long to wait before trying a failed download one more time. */
+const RETRY_DELAY = 500;
+
+/**
+ * When this many downloads stall within the given time, our connection to the
+ * host is most likely stuck. All our downloads share that connection, but
+ * normal images don't, so stop downloading things ourselves for a while.
+ */
+const MAX_STALLS = 3;
+const STALL_WINDOW = 10_000;
+const STALL_COOLDOWN = 30_000;
 
 type WantedCallback = () => boolean;
 
 type PendingImage = {
 	promise: Promise<Blob | null | undefined>;
 	wanted: WantedCallback[];
+	missing: boolean;
+	onMissing: (() => void)[];
 };
 
 const pending: Map<string, PendingImage> = new Map;
 
-const waiting: (() => void)[] = [];
+type WaitingCallback = (ready: boolean) => void;
+
+const waiting: WaitingCallback[] = [];
+const waiting_urgent: WaitingCallback[] = [];
 let downloads = 0;
+
+let stalls: number[] = [];
+let stuck_until = 0;
 
 let cache_promise: Promise<Cache | null> | null = null;
 
 
 async function openCache() {
 	try {
-		const cache = await window.caches.open(CACHE_NAME);
+		const cache = await withTimeout(window.caches.open(CACHE_NAME), STORAGE_TIMEOUT);
 		trimCache(cache).catch(() => { /* We'll try again next time. */ });
 		return cache;
 
@@ -67,30 +93,71 @@ async function trimCache(cache: Cache) {
 		await cache.delete(key);
 }
 
-async function startDownload() {
-	if ( downloads >= MAX_DOWNLOADS )
-		await new Promise<void>(resolve => waiting.push(resolve));
-	else
-		downloads++;
+function withTimeout<T>(promise: Promise<T>, timeout: number) {
+	return new Promise<T>((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error('Timed out')), timeout);
+		promise.then(resolve, reject).finally(() => clearTimeout(timer));
+	});
+}
+
+const isStuck = () => performance.now() < stuck_until;
+
+function onStall() {
+	const now = performance.now();
+	stalls = stalls.filter(time => now - time < STALL_WINDOW);
+	stalls.push(now);
+
+	if ( stalls.length >= MAX_STALLS ) {
+		stalls = [];
+		stuck_until = now + STALL_COOLDOWN;
+
+		// Don't make anything wait for a connection that isn't working.
+		for(const fn of [...waiting_urgent.splice(0), ...waiting.splice(0)])
+			fn(false);
+	}
+}
+
+function hasRoom(urgent: boolean) {
+	return downloads < (urgent ? MAX_DOWNLOADS : MAX_DOWNLOADS - URGENT_DOWNLOADS);
+}
+
+/** Wait for our turn. Returns false if we shouldn't download anything. */
+async function startDownload(urgent: boolean) {
+	if ( isStuck() )
+		return false;
+
+	if ( ! hasRoom(urgent) )
+		return new Promise<boolean>(resolve => (urgent ? waiting_urgent : waiting).push(resolve));
+
+	downloads++;
+	return true;
 }
 
 function finishDownload() {
-	// Hand our place directly to the next download, if there is one.
-	const next = waiting.shift();
-	if ( next )
-		next();
-	else
-		downloads--;
+	downloads--;
+
+	const next = (hasRoom(true) && waiting_urgent.shift()) ||
+		(hasRoom(false) && waiting.shift());
+
+	if ( next ) {
+		downloads++;
+		next(true);
+	}
 }
 
 /** Download an image. Throws if it's worth trying again. */
 async function download(url: string) {
 	const controller = new AbortController;
-	let timer: ReturnType<typeof setTimeout> | undefined;
+	let timer: ReturnType<typeof setTimeout> | undefined,
+		stalled = false;
 
 	const onProgress = () => {
 		clearTimeout(timer);
-		timer = setTimeout(() => controller.abort(), STALL_TIMEOUT);
+		timer = setTimeout(() => {
+			stalled = true;
+			onStall();
+			controller.abort();
+		}, STALL_TIMEOUT);
 	};
 
 	try {
@@ -122,28 +189,44 @@ async function download(url: string) {
 
 		return new Blob(chunks, {type: response.headers.get('Content-Type') ?? ''});
 
+	} catch(err) {
+		// Trying again would most likely use the same connection.
+		if ( stalled )
+			return null;
+		throw err;
+
 	} finally {
 		clearTimeout(timer);
 	}
 }
 
-async function loadBlob(url: string, wanted: WantedCallback[]) {
+async function readCache(cache: Cache, url: string) {
+	// The host varies its responses by origin, but we always make the same
+	// request so that doesn't matter.
+	const response = await cache.match(url, {ignoreVary: true});
+	return response ? response.blob() : null;
+}
+
+async function loadBlob(url: string, entry: PendingImage, urgent: boolean) {
 	const cache = await (cache_promise ??= openCache());
 	if ( ! cache )
 		return null;
 
-	// The host varies its responses by origin, but we always make the same
-	// request so that doesn't matter.
-	const cached = await cache.match(url, {ignoreVary: true});
+	const cached = await withTimeout(readCache(cache, url), STORAGE_TIMEOUT);
 	if ( cached )
-		return cached.blob();
+		return cached;
+
+	entry.missing = true;
+	for(const fn of entry.onMissing)
+		fn();
 
 	for(let attempt = 0; ; attempt++) {
-		await startDownload();
+		if ( ! await startDownload(urgent) )
+			return null;
 
 		try {
 			// Don't hold up other images if nobody is looking at this anymore.
-			if ( ! wanted.some(fn => fn()) )
+			if ( ! entry.wanted.some(fn => fn()) )
 				return undefined;
 
 			const blob = await download(url);
@@ -155,17 +238,16 @@ async function loadBlob(url: string, wanted: WantedCallback[]) {
 			return blob;
 
 		} catch(err) {
-			if ( attempt >= RETRY_DELAYS.length )
+			if ( attempt > 0 )
 				return null;
 
 		} finally {
 			finishDownload();
 		}
 
-		await new Promise(resolve => setTimeout(resolve, RETRY_DELAYS[attempt]));
+		await new Promise(resolve => setTimeout(resolve, RETRY_DELAY));
 	}
 }
-
 
 /** Whether or not we keep images from the provided URL's host. */
 export function canCacheImage(url: string) {
@@ -178,7 +260,6 @@ export function canCacheImage(url: string) {
 		return false;
 	}
 }
-
 
 /**
  * Pick the best image for the current display from a `srcset` that uses pixel
@@ -202,31 +283,45 @@ export function pickImage(src: string, srcset?: string | null) {
 	return src;
 }
 
-
 /**
  * Get an image from the cache, downloading and storing it if necessary.
  *
  * @param url The image's URL.
  * @param wanted Called before starting a download, to check that the image is
  * still wanted.
+ * @param onMissing Called if the image isn't in the cache and needs to be
+ * downloaded.
+ * @param urgent Whether to download this before images that aren't urgent.
  * @returns An object URL that should be revoked once it's no longer needed,
  * `null` if the image should be loaded normally instead, or `undefined` if
  * the image was no longer wanted.
  */
-export async function getCachedImage(url: string, wanted: WantedCallback) {
+export async function getCachedImage(
+	url: string,
+	wanted: WantedCallback,
+	onMissing: () => void,
+	urgent: boolean = false
+) {
 	url = new URL(url, location.href).toString();
 
 	let entry = pending.get(url);
-	if ( entry )
+	if ( entry ) {
 		entry.wanted.push(wanted);
-	else {
-		const callbacks = [wanted];
+		if ( entry.missing )
+			onMissing();
+		else
+			entry.onMissing.push(onMissing);
+
+	} else {
 		entry = {
-			wanted: callbacks,
-			promise: loadBlob(url, callbacks)
-				.catch(() => null)
-				.finally(() => pending.delete(url))
-		};
+			wanted: [wanted],
+			missing: false,
+			onMissing: [onMissing]
+		} as unknown as PendingImage;
+
+		entry.promise = loadBlob(url, entry, urgent)
+			.catch(() => null)
+			.finally(() => pending.delete(url));
 		pending.set(url, entry);
 	}
 
