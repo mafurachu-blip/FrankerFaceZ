@@ -8,6 +8,7 @@ import {has, get, once, maybe_call, set_equals, getTwitchEmoteURL, getTwitchEmot
 import {TWITCH_GLOBAL_SETS, EmoteTypes, TWITCH_POINTS_SETS, TWITCH_PRIME_SETS, WEBKIT_CSS as WEBKIT, IS_OSX, KNOWN_CODES, REPLACEMENT_BASE, REPLACEMENTS, KEYS} from 'utilities/constants';
 import {HIDDEN_CATEGORIES, CATEGORIES, CATEGORY_SORT, IMAGE_PATHS} from 'src/modules/chat/emoji';
 import {ClickOutside} from 'utilities/dom';
+import {canCacheImage, getCachedImage, pickImage, removeCachedImage} from 'utilities/image-cache';
 
 import Twilight from 'site';
 import Module from 'utilities/module';
@@ -962,7 +963,7 @@ export default class EmoteMenu extends Module {
 			</div>);
 		}
 
-		// Sources of images that have already loaded, and so should be cached.
+		// Sources of images that have already loaded, and so should be fast.
 		const loaded_images = new Set;
 
 		// Emote sets can have a thousand emotes. Loading them all at once makes
@@ -977,7 +978,8 @@ export default class EmoteMenu extends Module {
 
 				// Without a known size, we can't reserve space for the image.
 				this.state = {
-					load: ! window.IntersectionObserver || ! props.width || ! props.height || loaded_images.has(props.src)
+					load: ! window.IntersectionObserver || ! props.width || ! props.height,
+					cached: null
 				};
 
 				this.saveRef = ref => {
@@ -994,13 +996,48 @@ export default class EmoteMenu extends Module {
 			}
 
 			componentDidUpdate(old_props) {
-				if ( this.props.src !== old_props.src )
-					this.attempt = 0;
+				if ( this.props.src === old_props.src )
+					return;
+
+				this.attempt = 0;
+				if ( this.state.load )
+					this.load();
 			}
 
 			componentWillUnmount() {
+				this._unmounted = true;
 				clearTimeout(this._load_timer);
 				clearTimeout(this._retry_timer);
+				this.release();
+			}
+
+			release() {
+				// The image keeps working after this, once it has loaded.
+				if ( this.state.cached )
+					URL.revokeObjectURL(this.state.cached);
+			}
+
+			async load() {
+				const {src, srcSet} = this.props;
+				if ( this._loading === src )
+					return;
+
+				this._loading = src;
+				const cached = canCacheImage(src)
+					? await getCachedImage(pickImage(src, srcSet))
+					: null;
+
+				if ( this._loading === src )
+					this._loading = null;
+
+				if ( this._unmounted || src !== this.props.src ) {
+					if ( cached )
+						URL.revokeObjectURL(cached);
+					return;
+				}
+
+				this.release();
+				this.setState({load: true, cached});
 			}
 
 			setIntersecting(intersecting, delay) {
@@ -1008,18 +1045,27 @@ export default class EmoteMenu extends Module {
 				if ( ! intersecting )
 					return;
 
-				if ( delay )
-					this._load_timer = setTimeout(() => this.setState({load: true}), delay);
+				if ( delay && ! loaded_images.has(this.props.src) )
+					this._load_timer = setTimeout(() => this.load(), delay);
 				else
-					this.setState({load: true});
+					this.load();
 			}
 
 			onLoad() {
 				this.attempt = 0;
 				loaded_images.add(this.props.src);
+				this.release();
 			}
 
 			onError(event) {
+				// If we have a bad copy, get rid of it and load the image normally.
+				if ( this.state.cached ) {
+					removeCachedImage(pickImage(this.props.src, this.props.srcSet));
+					this.release();
+					this.setState({cached: null});
+					return;
+				}
+
 				const img = event.currentTarget,
 					delay = IMAGE_RETRY_DELAYS[this.attempt++];
 
@@ -1034,6 +1080,7 @@ export default class EmoteMenu extends Module {
 
 			render() {
 				const {emoji, src, srcSet, name, width, height} = this.props,
+					cached = this.state.cached,
 					cls = `emote-picker__emote-image${emoji ? ' ffz-emoji' : ''}`;
 
 				if ( ! this.state.load )
@@ -1041,8 +1088,8 @@ export default class EmoteMenu extends Module {
 
 				return (<img
 					class={cls}
-					src={src}
-					srcSet={srcSet}
+					src={cached ?? src}
+					srcSet={cached ? null : srcSet}
 					alt={name}
 					height={height ? `${height}px` : null}
 					width={width ? `${width}px` : null}
