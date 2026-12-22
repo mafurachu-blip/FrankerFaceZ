@@ -1024,7 +1024,7 @@ export default class EmoteMenu extends Module {
 
 				this._loading = src;
 				const cached = canCacheImage(src)
-					? await getCachedImage(pickImage(src, srcSet))
+					? await getCachedImage(pickImage(src, srcSet), () => this.isWanted())
 					: null;
 
 				if ( this._loading === src )
@@ -1036,11 +1036,23 @@ export default class EmoteMenu extends Module {
 					return;
 				}
 
+				// We were skipped, because we weren't near the visible area.
+				if ( cached === undefined ) {
+					if ( this.isWanted() )
+						this.load();
+					return;
+				}
+
 				this.release();
 				this.setState({load: true, cached});
 			}
 
+			isWanted() {
+				return ! this._unmounted && (this.state.load || this.near);
+			}
+
 			setIntersecting(intersecting, delay) {
+				this.near = intersecting;
 				clearTimeout(this._load_timer);
 				if ( ! intersecting )
 					return;
