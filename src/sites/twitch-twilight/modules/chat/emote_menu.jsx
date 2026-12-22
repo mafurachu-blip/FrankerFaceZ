@@ -55,6 +55,14 @@ function scrollIntoView(el, container) {
 }
 
 
+// While scrolling, how long an emote must stay near the visible area before we
+// load it, so that scrolling past emotes doesn't load every one of them.
+const IMAGE_SCROLL_DELAY = 200;
+
+// How long to wait before each attempt to reload an image that failed to load.
+const IMAGE_RETRY_DELAYS = [1000, 5000];
+
+
 function maybe_date(val) {
 	if ( ! val )
 		return val;
@@ -954,6 +962,96 @@ export default class EmoteMenu extends Module {
 			</div>);
 		}
 
+		// Sources of images that have already loaded, and so should be cached.
+		const loaded_images = new Set;
+
+		// Emote sets can have a thousand emotes. Loading them all at once makes
+		// the emotes the user is looking at wait for all the others, so only
+		// load images once they're near the visible area.
+		this.MenuEmoteImage = class FFZMenuEmoteImage extends React.Component {
+			constructor(props) {
+				super(props);
+
+				this.attempt = 0;
+				this.ref = null;
+
+				// Without a known size, we can't reserve space for the image.
+				this.state = {
+					load: ! window.IntersectionObserver || ! props.width || ! props.height || loaded_images.has(props.src)
+				};
+
+				this.saveRef = ref => {
+					if ( this.ref )
+						this.props.stopObserving(this.ref);
+
+					this.ref = ref;
+					if ( ref )
+						this.props.startObserving(ref, this);
+				}
+
+				this.onLoad = this.onLoad.bind(this);
+				this.onError = this.onError.bind(this);
+			}
+
+			componentDidUpdate(old_props) {
+				if ( this.props.src !== old_props.src )
+					this.attempt = 0;
+			}
+
+			componentWillUnmount() {
+				clearTimeout(this._load_timer);
+				clearTimeout(this._retry_timer);
+			}
+
+			setIntersecting(intersecting, delay) {
+				clearTimeout(this._load_timer);
+				if ( ! intersecting )
+					return;
+
+				if ( delay )
+					this._load_timer = setTimeout(() => this.setState({load: true}), delay);
+				else
+					this.setState({load: true});
+			}
+
+			onLoad() {
+				this.attempt = 0;
+				loaded_images.add(this.props.src);
+			}
+
+			onError(event) {
+				const img = event.currentTarget,
+					delay = IMAGE_RETRY_DELAYS[this.attempt++];
+
+				loaded_images.delete(this.props.src);
+				clearTimeout(this._retry_timer);
+
+				// Assigning src makes the browser load the image again, even
+				// though the value hasn't changed.
+				if ( delay )
+					this._retry_timer = setTimeout(() => img.src = this.props.src, delay);
+			}
+
+			render() {
+				const {emoji, src, srcSet, name, width, height} = this.props,
+					cls = `emote-picker__emote-image${emoji ? ' ffz-emoji' : ''}`;
+
+				if ( ! this.state.load )
+					return <span ref={this.saveRef} class={cls} style={{width: `${width}px`, height: `${height}px`}} />;
+
+				return (<img
+					class={cls}
+					src={src}
+					srcSet={srcSet}
+					alt={name}
+					height={height ? `${height}px` : null}
+					width={width ? `${width}px` : null}
+					onLoad={this.onLoad}
+					onError={this.onError}
+				/>);
+			}
+		}
+
 		this.MenuSection = class FFZMenuSection extends React.Component {
 			constructor(props) {
 				super(props);
@@ -1270,13 +1368,15 @@ export default class EmoteMenu extends Module {
 					onClick={(this.props.visibility_control || !emote.locked) && this.clickEmote}
 				>
 					<figure class="emote-picker__emote-figure">
-						<img
-							class={`emote-picker__emote-image${emote.emoji ? ' ffz-emoji' : ''}`}
+						<t.MenuEmoteImage
+							emoji={emote.emoji}
 							src={src}
 							srcSet={srcSet}
-							alt={emote.name}
-							height={emote.height ? `${emote.height}px` : null}
-							width={emote.width ? `${emote.width}px` : null}
+							name={emote.name}
+							height={emote.height}
+							width={emote.width}
+							startObserving={this.props.startObservingImage}
+							stopObserving={this.props.stopObservingImage}
 						/>
 					</figure>
 					{! visibility && has_modifiers && <div class="emote-button__options" />}
@@ -1501,6 +1601,7 @@ export default class EmoteMenu extends Module {
 				this.rebuildData();
 
 				this.observing = new Map;
+				this.observing_images = new Map;
 
 				this.addSection = inst => {
 					if ( ! this.sections.includes(inst) )
@@ -1521,6 +1622,9 @@ export default class EmoteMenu extends Module {
 				this.startObserving = this.startObserving.bind(this);
 				this.stopObserving = this.stopObserving.bind(this);
 				this.handleObserve = this.handleObserve.bind(this);
+				this.startObservingImage = this.startObservingImage.bind(this);
+				this.stopObservingImage = this.stopObservingImage.bind(this);
+				this.handleObserveImage = this.handleObserveImage.bind(this);
 				this.pickTone = this.pickTone.bind(this);
 				this.clickTab = this.clickTab.bind(this);
 				this.clickSideNav = this.clickSideNav.bind(this);
@@ -1536,8 +1640,7 @@ export default class EmoteMenu extends Module {
 					if ( this._observed === this.ref )
 						return;
 
-					this.observer.disconnect();
-					this.observer = this._observed = null;
+					this.destroyObserver();
 				}
 
 				if ( ! this.ref || ! window.IntersectionObserver )
@@ -1552,6 +1655,14 @@ export default class EmoteMenu extends Module {
 
 				for(const element of this.observing.keys())
 					this.observer.observe(element);
+
+				this.image_observer = new IntersectionObserver(this.handleObserveImage, {
+					root: this.ref,
+					rootMargin: '200px 0px'
+				});
+
+				for(const element of this.observing_images.keys())
+					this.image_observer.observe(element);
 
 				this.observeSoon();
 			}
@@ -1568,7 +1679,8 @@ export default class EmoteMenu extends Module {
 					return;
 
 				this.observer.disconnect();
-				this.observer = this._observed = null;
+				this.image_observer.disconnect();
+				this.observer = this.image_observer = this._observed = null;
 			}
 
 			scrollNavIntoView() {
@@ -1629,6 +1741,24 @@ export default class EmoteMenu extends Module {
 				this.observing.delete(element);
 				if ( this.observer )
 					this.observer.unobserve(element);
+			}
+
+			handleObserveImage(entries) {
+				const scrolling = performance.now() - this._last_scroll < IMAGE_SCROLL_DELAY,
+					delay = scrolling ? IMAGE_SCROLL_DELAY : 0;
+
+				for(const entry of entries)
+					this.observing_images.get(entry.target)?.setIntersecting(entry.isIntersecting, delay);
+			}
+
+			startObservingImage(element, inst) {
+				this.observing_images.set(element, inst);
+				this.image_observer?.observe(element);
+			}
+
+			stopObservingImage(element) {
+				this.observing_images.delete(element);
+				this.image_observer?.unobserve(element);
 			}
 
 			componentDidMount() {
@@ -1881,6 +2011,8 @@ export default class EmoteMenu extends Module {
 			}
 
 			handleTabScroll(event) {
+				this._last_scroll = performance.now();
+
 				if ( ! this.gifSection )
 					return;
 
@@ -3160,7 +3292,9 @@ export default class EmoteMenu extends Module {
 														addSection: this.addSection,
 														removeSection: this.removeSection,
 														startObserving: this.startObserving,
-														stopObserving: this.stopObserving
+														stopObserving: this.stopObserving,
+														startObservingImage: this.startObservingImage,
+														stopObservingImage: this.stopObservingImage
 													}
 												))}
 												{!loading && (! sets || ! sets.length) && this.renderEmpty()}

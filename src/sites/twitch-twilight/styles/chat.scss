@@ -450,6 +450,12 @@
 		max-height: 3.2rem
 	}
 
+	// Reserves space for an image that hasn't been loaded yet.
+	span.emote-picker__emote-image {
+		display: inline-block;
+		vertical-align: middle;
+	}
+
 	section:last-of-type {
 		& > div:last-child,
 		& > heading:last-child {
