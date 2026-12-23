@@ -62,6 +62,11 @@ type PendingImage = {
 
 const pending: Map<string, PendingImage> = new Map;
 
+/** How many images to keep ready to be displayed again without any delay. */
+const MAX_RECENT = 100;
+
+const recent: Map<string, string> = new Map;
+
 type WaitingCallback = (ready: boolean) => void;
 
 const waiting: WaitingCallback[] = [];
@@ -145,6 +150,53 @@ function finishDownload() {
 	}
 }
 
+/**
+ * Check that we have all of an image. Browsers don't report an error when a
+ * download ends early, and they display a partial animated image as nothing
+ * at all, so we need to be sure before we keep one.
+ */
+async function isComplete(blob: Blob) {
+	const read = async (start: number, length: number) =>
+		new DataView(await blob.slice(start, start + length).arrayBuffer());
+	const text = (view: DataView, offset: number) =>
+		String.fromCharCode(...new Uint8Array(view.buffer, offset, 4));
+
+	const size = blob.size,
+		header = await read(0, 12);
+
+	if ( header.byteLength < 12 )
+		return false;
+
+	// WebP files start with their size.
+	if ( text(header, 0) === 'RIFF' )
+		return header.getUint32(4, true) + 8 <= size;
+
+	// AVIF files are a list of boxes, each starting with its size.
+	if ( text(header, 4) === 'ftyp' ) {
+		let offset = 0;
+		while(offset < size) {
+			const box = await read(offset, 16);
+			if ( box.byteLength < 8 )
+				return false;
+
+			let length = box.getUint32(0);
+			if ( length === 0 )
+				return true;
+			if ( length === 1 )
+				length = box.byteLength < 16 ? 0 : Number(box.getBigUint64(8));
+			if ( length < 8 )
+				return false;
+
+			offset += length;
+		}
+
+		return offset === size;
+	}
+
+	// We don't know how to check anything else.
+	return true;
+}
+
 /** Download an image. Throws if it's worth trying again. */
 async function download(url: string) {
 	const controller = new AbortController;
@@ -187,7 +239,15 @@ async function download(url: string) {
 			chunks.push(value);
 		}
 
-		return new Blob(chunks, {type: response.headers.get('Content-Type') ?? ''});
+		const blob = new Blob(chunks, {type: response.headers.get('Content-Type') ?? ''}),
+			length = response.headers.has('Content-Encoding')
+				? 0
+				: Number(response.headers.get('Content-Length'));
+
+		if ( blob.size < length || ! await isComplete(blob) )
+			throw new Error('The download ended early');
+
+		return blob;
 
 	} catch(err) {
 		// Trying again would most likely use the same connection.
@@ -203,8 +263,17 @@ async function download(url: string) {
 async function readCache(cache: Cache, url: string) {
 	// The host varies its responses by origin, but we always make the same
 	// request so that doesn't matter.
-	const response = await cache.match(url, {ignoreVary: true});
-	return response ? response.blob() : null;
+	const response = await cache.match(url, {ignoreVary: true}),
+		blob = await response?.blob();
+
+	if ( ! blob )
+		return null;
+
+	if ( await isComplete(blob) )
+		return blob;
+
+	await cache.delete(url, {ignoreVary: true});
+	return null;
 }
 
 async function loadBlob(url: string, entry: PendingImage, urgent: boolean) {
@@ -267,6 +336,11 @@ export function canCacheImage(url: string) {
  * densities, use whichever is closer.
  */
 export function pickImage(src: string, srcset?: string | null) {
+	return pickSource(src, srcset).url;
+}
+
+/** Does the same as {@link pickImage}, but also returns the pixel density. */
+export function pickSource(src: string, srcset?: string | null) {
 	const density = window.devicePixelRatio || 1,
 		options = (srcset ?? '').split(/,\s+/)
 			.map(entry => entry.trim().split(/\s+/))
@@ -277,10 +351,10 @@ export function pickImage(src: string, srcset?: string | null) {
 	for(let i = 0; i < options.length; i++) {
 		const next = options[i + 1];
 		if ( ! next || density <= Math.sqrt(options[i].scale * next.scale) )
-			return options[i].url;
+			return options[i];
 	}
 
-	return src;
+	return {url: src, scale: 1};
 }
 
 /**
@@ -334,4 +408,51 @@ export async function getCachedImage(
 export async function removeCachedImage(url: string) {
 	const cache = await cache_promise;
 	await cache?.delete(new URL(url, location.href).toString(), {ignoreVary: true});
+}
+
+/** Get the object URL of an image from {@link keepRecentImage}, if there is one. */
+export function getRecentImage(url: string) {
+	const image = recent.get(url);
+	if ( ! image )
+		return null;
+
+	// Move it to the end, so we keep it for longer.
+	recent.delete(url);
+	recent.set(url, image);
+	return image;
+}
+
+/**
+ * Keep an object URL from {@link getCachedImage} around, so that the image can
+ * be displayed again right away. This takes care of revoking it.
+ *
+ * @returns The object URL to use for the image.
+ */
+export function keepRecentImage(url: string, image: string) {
+	const existing = getRecentImage(url);
+	if ( existing ) {
+		if ( existing !== image )
+			URL.revokeObjectURL(image);
+		return existing;
+	}
+
+	recent.set(url, image);
+	for(const [key, value] of recent) {
+		if ( recent.size <= MAX_RECENT )
+			break;
+
+		recent.delete(key);
+		URL.revokeObjectURL(value);
+	}
+
+	return image;
+}
+
+/** Forget about an object URL from {@link keepRecentImage}. */
+export function forgetRecentImage(url: string) {
+	const image = recent.get(url);
+	if ( image ) {
+		recent.delete(url);
+		URL.revokeObjectURL(image);
+	}
 }

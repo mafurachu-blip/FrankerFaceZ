@@ -6,6 +6,7 @@
 
 import Module from 'utilities/module';
 import { findReactFragment } from 'utilities/dom';
+import { canCacheImage, forgetRecentImage, getCachedImage, getRecentImage, keepRecentImage, pickSource, removeCachedImage } from 'utilities/image-cache';
 
 import { SourcedSet, getTwitchEmoteSrcSet } from 'utilities/object';
 import { TWITCH_POINTS_SETS, TWITCH_GLOBAL_SETS, TWITCH_PRIME_SETS, KNOWN_CODES, REPLACEMENTS, REPLACEMENT_BASE, KEYS } from 'utilities/constants';
@@ -24,6 +25,14 @@ const MATCH_ANY = 1;
 const NON_PREFIX_MATCH = 2;
 const CASE_INSENSITIVE_PREFIX_MATCH = 3;
 const EXACT_PREFIX_MATCH = 4;
+
+// How long to wait for an image from our own storage before showing a still
+// version of it, or loading it normally if there is no still version.
+const IMAGE_STILL_DELAY = 300;
+const IMAGE_SLOW_DELAY = 1500;
+
+// The height that Twitch limits images in the autocomplete popup to.
+const SUGGESTION_HEIGHT = 28;
 
 function getNodeText(node) {
 	if ( ! node )
@@ -969,6 +978,124 @@ export default class Input extends Module {
 	}
 
 
+	getSuggestionImage() {
+		if ( this.SuggestionImage )
+			return this.SuggestionImage;
+
+		const React = this.site.getReact(),
+			createElement = React?.createElement;
+
+		// This is always used with a key, so the image never changes.
+		return this.SuggestionImage = class FFZSuggestionImage extends React.Component {
+			constructor(props) {
+				super(props);
+
+				const {src, srcSet} = props;
+				this.source = src && canCacheImage(src) ? pickSource(src, srcSet) : null;
+
+				const cached = this.source && getRecentImage(this.source.url);
+
+				// The mode is what we're displaying:
+				// - none: Nothing, but with the same size as the image.
+				// - still: A small, still version of an animated image.
+				// - normal: The image, loaded normally by the browser.
+				// - cached: The image, from our own storage.
+				this.state = {
+					mode: cached ? 'cached' : this.source ? 'none' : 'normal',
+					cached
+				};
+
+				this.onError = this.onError.bind(this);
+			}
+
+			componentDidMount() {
+				if ( this.state.mode === 'none' )
+					this.load();
+			}
+
+			componentWillUnmount() {
+				this._unmounted = true;
+				clearTimeout(this._timer);
+			}
+
+			async load() {
+				const {stillSrcSet} = this.props,
+					url = this.source.url,
+					showInstead = () => {
+						if ( ! this._unmounted && this.state.mode === 'none' )
+							this.setState({mode: stillSrcSet ? 'still' : 'normal'});
+					};
+
+				clearTimeout(this._timer);
+				this._timer = setTimeout(showInstead, stillSrcSet ? IMAGE_STILL_DELAY : IMAGE_SLOW_DELAY);
+
+				let cached = await getCachedImage(
+					url,
+					() => ! this._unmounted,
+					() => stillSrcSet && showInstead(),
+					! stillSrcSet
+				);
+
+				if ( cached )
+					cached = keepRecentImage(url, cached);
+
+				if ( this._unmounted )
+					return;
+
+				clearTimeout(this._timer);
+
+				// We joined a download that was skipped, because nothing else
+				// needed it anymore.
+				if ( cached === undefined )
+					this.load();
+				else
+					this.setState({mode: cached ? 'cached' : 'normal', cached});
+			}
+
+			onError() {
+				const mode = this.state.mode;
+				if ( mode === 'cached' ) {
+					forgetRecentImage(this.source.url);
+					removeCachedImage(this.source.url);
+				}
+
+				if ( mode === 'cached' || mode === 'still' )
+					this.setState({mode: 'normal', cached: null});
+			}
+
+			render() {
+				const {srcSet, stillSrcSet, width, height} = this.props,
+					{mode, cached} = this.state;
+
+				let images = srcSet;
+				if ( mode === 'cached' )
+					images = `${cached} ${this.source.scale}x`;
+				else if ( mode === 'still' )
+					images = stillSrcSet;
+				else if ( mode === 'none' )
+					images = `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${width || 28}" height="${height || 28}"/>`)} 1x`;
+
+				// Reserve space, so that nothing moves once the image loads.
+				let style = null;
+				if ( width > 0 && height > 0 ) {
+					const scale = Math.min(1, SUGGESTION_HEIGHT / height) / 10;
+					style = {
+						minWidth: `${width * scale}rem`,
+						minHeight: `${height * scale}rem`
+					};
+				}
+
+				return (<img
+					class="emote-autocomplete-provider__image"
+					style={style}
+					srcSet={images}
+					onError={this.onError}
+				/>);
+			}
+		}
+	}
+
+
 	overrideEmoteMatcher(inst) {
 		if ( inst._ffz_override )
 			return;
@@ -1033,6 +1160,11 @@ export default class Input extends Module {
 		const React = this.site.getReact(),
 			createElement = React?.createElement;
 
+		const SuggestionImage = this.getSuggestionImage();
+
+		// The images below need keys. Without them, elements are reused for
+		// different emotes as the user types, and browsers keep displaying the
+		// previous image until the new one has loaded.
 		inst.renderFFZEmojiSuggestion = function(data) {
 			const showSource = t.chat.context.get('chat.tab-complete.show-source');
 			const label = showSource === 1
@@ -1044,6 +1176,7 @@ export default class Input extends Module {
 			return (<React.Fragment>
 				<div class="tw-relative tw-flex-shrink-0 tw-pd-05" title={data.token} favorite={data.favorite}>
 					<img
+						key={data.src}
 						class="emote-autocomplete-provider__image ffz-emoji"
 						src={data.src}
 						srcSet={data.srcset}
@@ -1067,9 +1200,13 @@ export default class Input extends Module {
 
 			return (<React.Fragment>
 				<div class="tw-relative tw-flex-shrink-0 tw-pd-05" title={emote.token} favorite={emote.favorite}>
-					<img
-						class="emote-autocomplete-provider__image"
+					<SuggestionImage
+						key={emote.srcSet}
+						src={emote.src}
 						srcSet={emote.srcSet}
+						stillSrcSet={emote.stillSrcSet}
+						width={emote.width}
+						height={emote.height}
 					/>
 					{emote.favorite && <figure class="ffz--favorite ffz-i-star" />}
 				</div>
@@ -1347,6 +1484,8 @@ export default class Input extends Module {
 				if ( ! Array.isArray(emote.filtered_aliases) )
 					continue;
 
+				const animated = anim && emote.animSrcSet;
+
 				for(const alias of emote.filtered_aliases) {
 					if ( ! alias )
 						continue;
@@ -1359,7 +1498,11 @@ export default class Input extends Module {
 						extra: source_line,
 						token: alias,
 						tokenLower: alias.toLowerCase(),
-						srcSet: anim && emote.animSrcSet || emote.srcSet,
+						src: animated ? emote.animSrc : emote.src,
+						srcSet: animated ? emote.animSrcSet : emote.srcSet,
+						stillSrcSet: animated ? emote.srcSet : null,
+						width: emote.width,
+						height: emote.height,
 						favorite: favorites.includes(emote.id)
 					});
 				}
